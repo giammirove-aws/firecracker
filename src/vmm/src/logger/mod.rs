@@ -24,7 +24,7 @@ pub use logging::{
 };
 pub use metrics::{
     IncMetric, LatencyAggregateMetrics, METRICS, MetricsError, ProcessTimeReporter,
-    SharedIncMetric, SharedStoreMetric, StoreMetric,
+    SharedIncMetric, SharedStoreMetric, StoreMetric, set_metrics_fd, write_last_metrics,
 };
 use utils::time::{ClockType, get_time_us};
 

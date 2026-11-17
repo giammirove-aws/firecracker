@@ -6,7 +6,7 @@ use libc::{
 };
 
 use crate::FcExitCode;
-use crate::logger::{IncMetric, LOGGER, METRICS, StoreMetric};
+use crate::logger::{IncMetric, LOGGER, METRICS, StoreMetric, write_last_metrics};
 use crate::utils::signal::register_signal_handler;
 
 // The offset of `si_syscall` (offending syscall identifier) within the siginfo structure
@@ -20,6 +20,8 @@ const SYS_SECCOMP_CODE: i32 = 1;
 
 #[inline]
 fn exit_with_code(exit_code: FcExitCode) {
+    // The counter the handler just set would otherwise never be emitted.
+    write_last_metrics();
     // SAFETY: Safe because we're terminating the process anyway.
     unsafe { libc::_exit(exit_code as i32) };
 }

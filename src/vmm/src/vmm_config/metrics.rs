@@ -3,11 +3,12 @@
 
 //! Auxiliary module for configuring the metrics system.
 use std::collections::BTreeMap;
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::logger::{FcLineWriter, METRICS};
+use crate::logger::{FcLineWriter, METRICS, set_metrics_fd};
 use crate::utils::open_file_nonblock;
 
 /// Strongly typed structure used to describe the metrics system.
@@ -32,13 +33,14 @@ pub enum MetricsConfigError {
 
 /// Configures the metrics as described in `metrics_cfg`.
 pub fn init_metrics(metrics_cfg: MetricsConfig) -> Result<(), MetricsConfigError> {
-    let writer = FcLineWriter::new(
-        open_file_nonblock(&metrics_cfg.metrics_path)
-            .map_err(|err| MetricsConfigError::InitializationFailure(err.to_string()))?,
-    );
-    METRICS
-        .init(writer)
+    let file = open_file_nonblock(&metrics_cfg.metrics_path)
         .map_err(|err| MetricsConfigError::InitializationFailure(err.to_string()))?;
+    let fd = file.as_raw_fd();
+    METRICS
+        .init(FcLineWriter::new(file))
+        .map_err(|err| MetricsConfigError::InitializationFailure(err.to_string()))?;
+    // The writer now owns the file for the lifetime of the process.
+    set_metrics_fd(fd);
 
     if metrics_cfg.emit_id {
         METRICS.id.enable();

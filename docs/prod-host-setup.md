@@ -76,8 +76,10 @@ Firecracker installs custom signal handlers for some of the POSIX signals, such
 as SIGSEGV, SIGSYS, etc.
 
 The custom signal handlers used by Firecracker for fatal signals record the
-signal in the metrics, write one line to the log file (none when logging to
-stdout) and exit. They do not flush the metrics before exiting.
+signal in the metrics, write a last metrics line with only the timestamp, the
+`id` (when enabled), `seccomp` and the fatal-signal counters of `signals`,
+write one line to the log file (none when logging to stdout) and exit. They do
+not flush the other metrics before exiting.
 
 Since a Firecracker thread may become unresponsive for various reasons, we
 recommend that customers have an overwatcher process on the host, that

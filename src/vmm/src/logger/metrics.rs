@@ -70,8 +70,9 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::io::Write;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, TryLockError};
 
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
@@ -150,6 +151,19 @@ impl<T: Serialize + Debug, M: Write + Send + Debug> Metrics<T, M> {
             // If the metrics are not initialized, no error is thrown but we do let the user know
             // that metrics were not written.
             Ok(false)
+        }
+    }
+
+    /// For the fatal signal handlers: runs `write` while holding the metrics lock if it is free,
+    /// so that no flush starts meanwhile, and without it otherwise. Never waits for the lock: the
+    /// signal may have interrupted a flush on this thread. `write` is told whether a flush holds
+    /// the lock, in which case the destination may end in a partial line. Returns `None` without
+    /// running `write` if the metrics are not initialized.
+    pub fn with_flush_paused<R>(&self, write: impl FnOnce(bool) -> R) -> Option<R> {
+        let lock = self.metrics_buf.get()?;
+        match lock.try_lock() {
+            Ok(_guard) => Some(write(false)),
+            Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => Some(write(true)),
         }
     }
 }
@@ -750,6 +764,124 @@ impl SignalMetrics {
     }
 }
 
+/// Raw fd of the metrics destination, `-1` until the metrics are configured. The fatal signal
+/// handlers write the last metrics line through it, bypassing the `LineWriter` and its lock.
+static METRICS_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// Records the raw fd of the metrics destination once the metrics are configured. The destination
+/// stays open for the lifetime of the process.
+pub fn set_metrics_fd(fd: RawFd) {
+    METRICS_FD.store(fd, Ordering::Release);
+}
+
+/// Size of the stack buffer the last metrics line is serialized into. The line is bounded (see
+/// `test_last_metrics_max_len`), so serialization never runs out of room and never reaches
+/// serde_json's error path, which allocates.
+const LAST_METRICS_BUF_LEN: usize = 512;
+
+/// The last metrics line, written by the fatal signal handlers before they exit: the counters they
+/// set, which nothing else would ever emit, under the same keys as the regular metrics line. It
+/// holds plain values copied from the `SharedStoreMetric`s: serializing a `SharedIncMetric` (such
+/// as `signals.sigpipe`) resets it, which would race with a regular flush.
+#[derive(Debug, Serialize)]
+struct LastMetrics<'a> {
+    utc_timestamp_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    seccomp: LastSeccompMetrics,
+    signals: LastSignalMetrics,
+}
+
+#[derive(Debug, Serialize)]
+struct LastSeccompMetrics {
+    num_faults: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct LastSignalMetrics {
+    sigbus: u64,
+    sigsegv: u64,
+    sigxfsz: u64,
+    sigxcpu: u64,
+    sighup: u64,
+    sigill: u64,
+}
+
+impl<'a> LastMetrics<'a> {
+    fn new(metrics: &FirecrackerMetrics, id: Option<&'a str>, utc_timestamp_ms: u64) -> Self {
+        let signals = &metrics.signals;
+        Self {
+            utc_timestamp_ms,
+            id,
+            seccomp: LastSeccompMetrics {
+                num_faults: metrics.seccomp.num_faults.fetch(),
+            },
+            signals: LastSignalMetrics {
+                sigbus: signals.sigbus.fetch(),
+                sigsegv: signals.sigsegv.fetch(),
+                sigxfsz: signals.sigxfsz.fetch(),
+                sigxcpu: signals.sigxcpu.fetch(),
+                sighup: signals.sighup.fetch(),
+                sigill: signals.sigill.fetch(),
+            },
+        }
+    }
+
+    /// Serializes the line into `buf` and returns its length. It ends with a newline, and starts
+    /// with one if `mid_line`, to terminate a line an interrupted flush left partial. Returns `None`
+    /// if the line does not fit, which `test_last_metrics_max_len` rules out.
+    fn encode(&self, buf: &mut [u8; LAST_METRICS_BUF_LEN], mid_line: bool) -> Option<usize> {
+        let start = usize::from(mid_line);
+        buf[0] = b'\n';
+        // Leave room for the trailing newline.
+        let (body, _) = buf[start..].split_at_mut(LAST_METRICS_BUF_LEN - start - 1);
+        let capacity = body.len();
+        let mut out = &mut body[..];
+        serde_json::to_writer(&mut out, self).ok()?;
+        let end = start + capacity - out.len();
+        buf[end] = b'\n';
+        Some(end + 1)
+    }
+}
+
+/// Milliseconds since the Unix epoch, or 0 if the clock cannot be read. Calls `clock_gettime`
+/// directly, which is async-signal-safe and cannot panic.
+fn utc_now_ms() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, writable timespec.
+    if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) } != 0 {
+        return 0;
+    }
+    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let millis = u64::try_from(ts.tv_nsec).unwrap_or(0) / 1_000_000;
+    secs.saturating_mul(1000).saturating_add(millis)
+}
+
+/// Writes the last metrics line for a fatal signal handler that is about to exit: the signal and
+/// seccomp counters, serialized into a stack buffer and written with a single `write(2)` to the
+/// metrics destination. It does not allocate and never waits for a lock, so it is safe in a
+/// handler that interrupted the allocator or a metrics flush. Best-effort: nothing is written if
+/// the metrics are not configured or the write fails (e.g. the destination reached its file size
+/// limit). On a FIFO the line is written atomically (it is far below `PIPE_BUF`).
+pub fn write_last_metrics() {
+    let fd = METRICS_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return;
+    }
+    METRICS.with_flush_paused(|mid_line| {
+        let line = LastMetrics::new(&METRICS, METRICS.id.get(), utc_now_ms());
+        let mut buf = [0u8; LAST_METRICS_BUF_LEN];
+        if let Some(len) = line.encode(&mut buf, mid_line) {
+            // SAFETY: `fd` is the metrics destination, open for the lifetime of the process, and
+            // `buf[..len]` is initialized.
+            let _ = unsafe { libc::write(fd, buf.as_ptr().cast(), len) };
+        }
+    });
+}
+
 /// Provides efficient way to record LatencyAggregateMetrics
 #[derive(Debug)]
 pub struct LatencyMetricsRecorder<'a> {
@@ -955,6 +1087,16 @@ impl InstanceIdField {
     pub fn enable(&self) {
         self.enabled.store(true, Ordering::Relaxed);
     }
+
+    /// The `id` the metrics lines carry, if its emission is enabled.
+    fn get(&self) -> Option<&'static str> {
+        self.enabled.load(Ordering::Relaxed).then(|| {
+            INSTANCE_ID
+                .get()
+                .map(String::as_str)
+                .unwrap_or(DEFAULT_INSTANCE_ID)
+        })
+    }
 }
 
 macro_rules! create_serialize_proxy {
@@ -1094,6 +1236,88 @@ mod tests {
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
+
+    fn last_metrics_line(line: &LastMetrics, mid_line: bool) -> Vec<u8> {
+        let mut buf = [0u8; LAST_METRICS_BUF_LEN];
+        let len = line.encode(&mut buf, mid_line).unwrap();
+        buf[..len].to_vec()
+    }
+
+    #[test]
+    fn test_last_metrics_max_len() {
+        // The longest line: every counter and the timestamp at u64::MAX, and the longest instance
+        // id the jailer accepts.
+        let metrics = FirecrackerMetrics::new();
+        for counter in [
+            &metrics.seccomp.num_faults,
+            &metrics.signals.sigbus,
+            &metrics.signals.sigsegv,
+            &metrics.signals.sigxfsz,
+            &metrics.signals.sigxcpu,
+            &metrics.signals.sighup,
+            &metrics.signals.sigill,
+        ] {
+            counter.store(u64::MAX);
+        }
+        let id = "a".repeat(64);
+        let line = last_metrics_line(&LastMetrics::new(&metrics, Some(&id), u64::MAX), true);
+        assert!(line.len() <= LAST_METRICS_BUF_LEN);
+        // A single write of at most PIPE_BUF bytes is atomic on a FIFO.
+        assert!(line.len() <= libc::PIPE_BUF);
+    }
+
+    #[test]
+    fn test_last_metrics_line() {
+        let metrics = FirecrackerMetrics::new();
+        metrics.signals.sigsegv.store(1);
+        metrics.seccomp.num_faults.store(1);
+        let last = LastMetrics::new(&metrics, Some("vm-1"), 1234);
+
+        let line = last_metrics_line(&last, false);
+        assert_eq!(line.first(), Some(&b'{'));
+        assert_eq!(line.last(), Some(&b'\n'));
+        let mid_line = last_metrics_line(&last, true);
+        assert_eq!(mid_line[0], b'\n');
+        assert_eq!(mid_line[1..], line[..]);
+
+        let value: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(value["utc_timestamp_ms"], 1234);
+        assert_eq!(value["id"], "vm-1");
+        assert_eq!(value["seccomp"]["num_faults"], 1);
+        assert_eq!(value["signals"]["sigsegv"], 1);
+        assert_eq!(value["signals"]["sigbus"], 0);
+
+        // The keys are the regular line's, minus the SharedIncMetric `sigpipe`.
+        let keys = |v: &serde_json::Value| -> Vec<String> {
+            v.as_object().unwrap().keys().cloned().collect()
+        };
+        let regular = serde_json::to_value(&metrics).unwrap();
+        assert_eq!(keys(&value["seccomp"]), keys(&regular["seccomp"]));
+        let mut signals = keys(&regular["signals"]);
+        signals.retain(|k| k != "sigpipe");
+        assert_eq!(keys(&value["signals"]), signals);
+
+        // Without an id, there is no `id` key.
+        let value: serde_json::Value = serde_json::from_slice(&last_metrics_line(
+            &LastMetrics::new(&metrics, None, 0),
+            false,
+        ))
+        .unwrap();
+        assert!(value.get("id").is_none());
+    }
+
+    #[test]
+    fn test_with_flush_paused() {
+        let m = Metrics::<_, Vec<u8>>::new(FirecrackerMetrics::new());
+        assert_eq!(m.with_flush_paused(|mid_line| mid_line), None);
+
+        m.init(Vec::new()).unwrap();
+        assert_eq!(m.with_flush_paused(|mid_line| mid_line), Some(false));
+
+        // A fatal signal can interrupt a flush on the thread that holds the lock.
+        let _guard = m.metrics_buf.get().unwrap().lock().unwrap();
+        assert_eq!(m.with_flush_paused(|mid_line| mid_line), Some(true));
+    }
 
     #[test]
     fn test_init() {

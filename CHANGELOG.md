@@ -99,11 +99,12 @@ and this project adheres to
 - [#6419](https://github.com/firecracker-microvm/firecracker/issues/6419): Fixed
   Firecracker hanging when a fatal signal arrived while the thread held a libc
   lock, for example inside `malloc`. The fatal signal handlers now only store
-  the signal metric, write the shutdown line and exit. The line goes to the log
+  the signal metric, write the last metrics line and the shutdown line, and
+  exit. The last metrics line carries only `utc_timestamp_ms`, `id` (when
+  enabled), `seccomp` and the fatal-signal counters of `signals`; other metrics
+  since the previous flush are not written. The shutdown line goes to the log
   file without the usual prefix and regardless of the log level and module
-  filter, and nothing is written when logging to stdout. The metrics are no
-  longer flushed on this path, so the final metrics line, with the `signals` and
-  `seccomp` counters for that signal, is not written.
+  filter, and nothing is written when logging to stdout.
 
 - [#6302](https://github.com/firecracker-microvm/firecracker/issues/6302): Fixed
   AMX tile state being lost after a snapshot restore. The IA32_XFD and
