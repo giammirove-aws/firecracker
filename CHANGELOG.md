@@ -112,6 +112,13 @@ and this project adheres to
 
 ### Fixed
 
+- [#6435](https://github.com/firecracker-microvm/firecracker/issues/6435): Fixed
+  a seccomp violation in the API, vCPU and block worker threads when the musl
+  allocator cannot grow the heap with `brk` and falls back to reserving its
+  metadata with `mmap(PROT_NONE)` and `mprotect(PROT_READ | PROT_WRITE)`. The
+  violation made the fatal `SIGSYS` handler deadlock on the allocator lock,
+  leaving Firecracker alive but unresponsive (for example in the middle of a
+  snapshot).
 - [#6302](https://github.com/firecracker-microvm/firecracker/issues/6302): Fixed
   AMX tile state being lost after a snapshot restore. The IA32_XFD and
   IA32_XFD_ERR MSRs are now saved in snapshots. Without them a restored guest

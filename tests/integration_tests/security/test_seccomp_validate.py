@@ -83,3 +83,86 @@ def test_validate_filter(seccompiler, bin_test_syscall, monkeypatch, tmp_path, t
                 # if we call it with unallowed args, it should exit 159
                 # 159 = 128 (abnormal termination) + 31 (SIGSYS)
                 assert outcome.returncode == 159
+
+
+# Protection and flag values, so the table below reads like the syscalls.
+PROT_NONE, PROT_READ, PROT_WRITE, PROT_EXEC = 0, 1, 2, 4
+MAP_SHARED, MAP_PRIVATE, MAP_ANONYMOUS = 0x01, 0x02, 0x20
+
+# (name, syscall, args, {thread: allowed}) for the default filters. musl's
+# allocator falls back to `mmap(PROT_NONE)` + `mprotect(PROT_READ|PROT_WRITE)`
+# for its metadata once `brk` fails, from any thread that allocates, so every
+# thread must allow that pair. Anything that can make memory executable must
+# trap on every thread.
+FILTER_CASES = [
+    (
+        "musl metadata reserve",
+        "mmap",
+        [0, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS],
+        {"vmm": True, "api": True, "vcpu": True, "blk_worker": True},
+    ),
+    (
+        "musl metadata enable",
+        "mprotect",
+        [0, 4096, PROT_READ | PROT_WRITE],
+        {"vmm": True, "api": True, "vcpu": True, "blk_worker": True},
+    ),
+    (
+        "shared PROT_NONE mapping",
+        "mmap",
+        [0, 4096, PROT_NONE, MAP_SHARED | MAP_ANONYMOUS],
+        {"vmm": False, "api": False, "vcpu": False, "blk_worker": False},
+    ),
+    (
+        "executable anonymous mapping",
+        "mmap",
+        [0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS],
+        {"vmm": False, "api": False, "vcpu": False, "blk_worker": False},
+    ),
+    (
+        "make memory executable",
+        "mprotect",
+        [0, 4096, PROT_READ | PROT_EXEC],
+        {"vmm": False, "api": False, "vcpu": False, "blk_worker": False},
+    ),
+    (
+        "make memory read/write/executable",
+        "mprotect",
+        [0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC],
+        {"vmm": False, "api": False, "vcpu": False, "blk_worker": False},
+    ),
+    (
+        "make memory read-only",
+        "mprotect",
+        [0, 4096, PROT_READ],
+        {"vmm": True, "api": False, "vcpu": False, "blk_worker": False},
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "name,syscall,args,expected", FILTER_CASES, ids=[c[0] for c in FILTER_CASES]
+)
+def test_filter_cases(
+    seccompiler, bin_test_syscall, monkeypatch, tmp_path, name, syscall, args, expected
+):
+    """Assert the default filters allow or trap specific syscalls, per thread."""
+    assert set(expected) == set(FILTER_THREADS), f"{name}: table must list every thread"
+
+    fc_filter = json.loads(FC_FILTER_PATH.read_text(encoding="ascii"))
+    monkeypatch.chdir(tmp_path)
+    resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
+    seccompiler.compile(fc_filter, split_output=True)
+
+    arch = seccomp.Arch.X86_64 if ARCH == "x86_64" else seccomp.Arch.AARCH64
+    syscall_id = seccomp.resolve_syscall(arch, syscall)
+    args_str = " ".join(str(x) for x in args)
+    wrong = []
+    for thread, allowed in expected.items():
+        outcome = utils.run_cmd(
+            f"{bin_test_syscall} {thread}.bpf {syscall_id} {args_str}"
+        )
+        # 0: the syscall ran; 159 = 128 + SIGSYS: the filter trapped it
+        if outcome.returncode != (0 if allowed else 159):
+            wrong.append(f"{thread} {'trapped' if allowed else 'allowed'} it")
+    assert not wrong, f"{name} ({syscall} {args_str}): " + ", ".join(wrong)

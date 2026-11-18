@@ -1210,6 +1210,19 @@
                 ]
             },
             {
+                "syscall": "mprotect",
+                "comment": "Used by the musl allocator to make reserved allocator metadata pages usable once the heap cannot grow with brk",
+                "args": [
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3,
+                        "comment": "libc::PROT_READ|libc::PROT_WRITE"
+                    }
+                ]
+            },
+            {
                 "syscall": "rt_sigaction",
                 "comment": "rt_sigaction is used by libc::abort during a panic to install the default handler for SIGABRT",
                 "args": [
@@ -1474,6 +1487,39 @@
                 ]
             },
             {
+                "syscall": "mmap",
+                "comment": "Used by the musl allocator to reserve allocator metadata once the heap cannot grow with brk",
+                "args": [
+                    {
+                        "index": 3,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 34,
+                        "comment": "libc::MAP_ANONYMOUS|libc::MAP_PRIVATE"
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 0,
+                        "comment": "libc::PROT_NONE"
+                    }
+                ]
+            },
+            {
+                "syscall": "mprotect",
+                "comment": "Used by the musl allocator to make reserved allocator metadata pages usable once the heap cannot grow with brk",
+                "args": [
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3,
+                        "comment": "libc::PROT_READ|libc::PROT_WRITE"
+                    }
+                ]
+            },
+            {
                 "syscall": "rt_sigaction",
                 "comment": "rt_sigaction is used by libc::abort during a panic to install the default handler for SIGABRT",
                 "args": [
@@ -1713,6 +1759,19 @@
                         "op": {"masked_eq": 4},
                         "val": 0,
                         "comment": "Ensure PROT_EXEC is not set"
+                    }
+                ]
+            },
+            {
+                "syscall": "mprotect",
+                "comment": "Used by the musl allocator to make reserved allocator metadata pages usable once the heap cannot grow with brk",
+                "args": [
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3,
+                        "comment": "libc::PROT_READ|libc::PROT_WRITE"
                     }
                 ]
             },
