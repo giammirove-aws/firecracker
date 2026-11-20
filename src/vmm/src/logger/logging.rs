@@ -88,26 +88,129 @@ impl Logger {
 
         Ok(())
     }
+}
 
-    /// Writes a line to the log file for a signal handler: without the usual
-    /// prefix or level filter, without allocating and without waiting for a
-    /// lock, since the interrupted frame may hold the allocator's or the
-    /// logger's. Does nothing when logs go to stdout, which the interrupted
-    /// frame may be writing to.
-    pub fn log_from_signal_handler(&self, args: std::fmt::Arguments) {
+/// Size of the stack buffer [`Logger::log_fatal`] formats a line into; longer lines are cut.
+pub const FATAL_LOG_LINE_MAX: usize = 512;
+
+/// `fmt::Write` into a fixed buffer, dropping whatever doesn't fit.
+struct StackLine<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl std::fmt::Write for StackLine<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let n = s.len().min(self.buf.len() - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+/// UTC civil date and time of `secs` since the epoch (Howard Hinnant's `civil_from_days`).
+fn utc_from_epoch(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    (
+        year,
+        month as u32,
+        day as u32,
+        (rem / 3600) as u32,
+        (rem / 60 % 60) as u32,
+        (rem % 60) as u32,
+    )
+}
+
+impl Logger {
+    /// Logs an error line from a fatal signal handler, which may run on top of code that holds
+    /// the allocator lock, the logger lock or `Stdout`'s `RefCell`. Same layout and module filter
+    /// as [`Log::log`], but: formatted into a stack buffer (no allocation); the timestamp is UTC
+    /// from `clock_gettime`, because `localtime_r` takes a libc lock; the logger lock is only
+    /// tried; stdout is written with a raw `write(2)` instead of `std::io::Stdout`.
+    ///
+    /// `module` and `file`/`line` are the caller's `module_path!()`, `file!()` and `line!()`.
+    pub fn log_fatal(
+        &self,
+        module: &'static str,
+        file: &'static str,
+        line: u32,
+        args: std::fmt::Arguments,
+    ) {
+        use std::fmt::Write as _;
+
         let Ok(config) = self.0.try_read() else {
             return;
         };
-        let Some(mut file) = config.target.as_ref() else {
-            return;
-        };
-        let mut buf = [0u8; 128];
-        let mut line = &mut buf[..];
-        if writeln!(line, "{args}").is_err() {
+        if let Some(filter) = &config.filter.module
+            && !module.starts_with(filter.as_str())
+        {
             return;
         }
-        let unused = line.len();
-        let _ = file.write_all(&buf[..buf.len() - unused]);
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid, writable timespec.
+        unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
+        let (year, mon, day, hour, min, sec) = utc_from_epoch(ts.tv_sec);
+        let thread = thread::current();
+
+        let mut buf = [0u8; FATAL_LOG_LINE_MAX];
+        let mut out = StackLine {
+            buf: &mut buf,
+            len: 0,
+        };
+        let _ = write!(
+            out,
+            "{year}-{mon:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{:09} [{}:{}",
+            ts.tv_nsec,
+            INSTANCE_ID
+                .get()
+                .map(|s| s.as_str())
+                .unwrap_or(DEFAULT_INSTANCE_ID),
+            thread.name().unwrap_or("-"),
+        );
+        if config.format.show_level {
+            let _ = out.write_str(":ERROR");
+        }
+        if config.format.show_log_origin {
+            let _ = write!(out, ":{file}:{line}");
+        }
+        let _ = write!(out, "] {args}");
+        // Keep the newline even when the line was cut.
+        if out.len == out.buf.len() {
+            out.len -= 1;
+        }
+        let _ = out.write_str("\n");
+        let line = &out.buf[..out.len];
+
+        let result = match config.target.as_ref() {
+            Some(mut file) => file.write_all(line),
+            None => {
+                // SAFETY: `line` is a valid buffer; fd 1 may be closed, which only fails the write.
+                let n =
+                    unsafe { libc::write(libc::STDOUT_FILENO, line.as_ptr().cast(), line.len()) };
+                if usize::try_from(n).is_ok_and(|n| n == line.len()) {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::from_raw_os_error(libc::EIO))
+                }
+            }
+        };
+        if result.is_err() {
+            METRICS.logger.missed_log_count.inc();
+        }
     }
 }
 
@@ -432,25 +535,47 @@ mod tests {
     }
 
     #[test]
-    fn test_log_from_signal_handler() {
+    fn test_log_fatal() {
         let file = vmm_sys_util::tempfile::TempFile::new().unwrap();
         let logger = Logger(RwLock::new(LoggerConfiguration {
             target: Some(file.as_file().try_clone().unwrap()),
             filter: LogFilter { module: None },
             format: LogFormat {
-                show_level: false,
-                show_log_origin: false,
+                show_level: true,
+                show_log_origin: true,
             },
         }));
-        logger.log_from_signal_handler(format_args!("signal {}, code {}.", 25, 0));
+        logger.log_fatal(
+            "vmm::x",
+            "dir/app.rs",
+            200,
+            format_args!("signal {}, code {}.", 25, 0),
+        );
 
         // The handler can run on the thread that is in update().
         let guard = logger.0.write().unwrap();
-        logger.log_from_signal_handler(format_args!("dropped"));
+        logger.log_fatal("vmm::x", "dir/app.rs", 201, format_args!("dropped"));
         drop(guard);
 
         let contents = std::fs::read_to_string(file.as_path()).unwrap();
-        assert_eq!(contents, "signal 25, code 0.\n");
+        let (time, rest) = contents.split_once(' ').unwrap();
+        assert_eq!(
+            time.len(),
+            "2026-11-20T14:01:00.027328827".len(),
+            "{contents}"
+        );
+        let thread = thread::current().name().unwrap_or("-").to_string();
+        assert_eq!(
+            rest,
+            format!("[{DEFAULT_INSTANCE_ID}:{thread}:ERROR:dir/app.rs:200] signal 25, code 0.\n")
+        );
+    }
+
+    #[test]
+    fn test_utc_from_epoch() {
+        assert_eq!(utc_from_epoch(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(utc_from_epoch(951_782_400), (2000, 2, 29, 0, 0, 0));
+        assert_eq!(utc_from_epoch(1_795_010_158), (2026, 11, 18, 13, 55, 58));
     }
 
     #[test]

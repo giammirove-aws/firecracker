@@ -18,6 +18,15 @@ const SI_OFF_SYSCALL: isize = 6;
 
 const SYS_SECCOMP_CODE: i32 = 1;
 
+// Logs an error line without allocating, waiting on a lock or using `std::io::Stdout`: the
+// signal may have interrupted code on this thread that holds the allocator lock, the logger
+// lock or `Stdout`'s `RefCell`.
+macro_rules! fatal_log {
+    ($($arg:tt)+) => {
+        LOGGER.log_fatal(module_path!(), file!(), line!(), format_args!($($arg)+))
+    };
+}
+
 #[inline]
 fn exit_with_code(exit_code: FcExitCode) {
     // The counter the handler just set would otherwise never be emitted.
@@ -40,10 +49,11 @@ macro_rules! generate_handler {
             }
             $signal_metric.store(1);
 
-            LOGGER.log_from_signal_handler(format_args!(
+            fatal_log!(
                 "Shutting down VM after intercepting signal {}, code {}.",
-                si_signo, si_code
-            ));
+                si_signo,
+                si_code
+            );
 
             $body(si_code, info);
 
@@ -64,10 +74,10 @@ fn log_sigsys_err(si_code: c_int, info: *mut siginfo_t) {
     // SAFETY: Other signals which might do async unsafe things incompatible with the rest of this
     // function are blocked due to the sa_mask used when registering the signal handler.
     let syscall = unsafe { *(info as *const i32).offset(SI_OFF_SYSCALL) };
-    LOGGER.log_from_signal_handler(format_args!(
+    fatal_log!(
         "Shutting down VM after intercepting a bad syscall ({}).",
         syscall
-    ));
+    );
 }
 
 fn empty_fn(_si_code: c_int, _info: *mut siginfo_t) {}
@@ -138,10 +148,7 @@ extern "C" fn sigpipe_handler(num: c_int, info: *mut siginfo_t, _unused: *mut c_
     let si_code = unsafe { (*info).si_code };
 
     if num != si_signo || num != SIGPIPE {
-        LOGGER.log_from_signal_handler(format_args!(
-            "Received invalid signal {}, code {}.",
-            si_signo, si_code
-        ));
+        fatal_log!("Received invalid signal {}, code {}.", si_signo, si_code);
         return;
     }
 
@@ -159,6 +166,10 @@ pub fn register_signal_handlers() -> vmm_sys_util::errno::Result<()> {
     // register a signal handler which will be called in the current thread and will interrupt
     // whatever work is done on the current thread, so we have to keep in mind that the registered
     // signal handler must only do async-signal-safe operations.
+    //
+    // std may create the main thread's handle lazily, on the first `thread::current()`, which
+    // allocates; do it here so that `Logger::log_fatal` never is that first call.
+    let _ = std::thread::current();
     register_signal_handler(SIGSYS, sigsys_handler)?;
     register_signal_handler(SIGBUS, sigbus_handler)?;
     register_signal_handler(SIGSEGV, sigsegv_handler)?;

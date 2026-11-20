@@ -113,6 +113,7 @@ and this project adheres to
   violation made the fatal `SIGSYS` handler deadlock on the allocator lock,
   leaving Firecracker alive but unresponsive (for example in the middle of a
   snapshot).
+
 - [#6302](https://github.com/firecracker-microvm/firecracker/issues/6302): Fixed
   AMX tile state being lost after a snapshot restore. The IA32_XFD and
   IA32_XFD_ERR MSRs are now saved in snapshots. Without them a restored guest
