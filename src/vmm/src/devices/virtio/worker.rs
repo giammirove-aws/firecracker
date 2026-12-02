@@ -387,6 +387,21 @@ pub(crate) enum ParkedThreads<W: QueueGroupWorker> {
     Threaded(Vec<WorkerHandle<W>>),
 }
 
+/// Who owns a device's data path.
+#[derive(Debug)]
+pub(crate) enum DeviceState<W: QueueGroupWorker> {
+    /// Not activated, or reset: the device holds every queue group's resources, and the threads
+    /// they will run on, if any.
+    Configuring {
+        resources: Vec<W::Resources>,
+        threads: ParkedThreads<W>,
+    },
+    /// Activated.
+    Active(ActiveDevice<W>),
+    /// Only while a transition takes the state out and puts the next one in.
+    Placeholder,
+}
+
 /// The data path of an activated device.
 #[derive(Debug)]
 pub(crate) enum ActiveDevice<W: QueueGroupWorker> {
@@ -583,6 +598,156 @@ impl<W: QueueGroupWorker + 'static> ActiveDevice<W> {
                 finish_all(handles);
                 workers.into_iter().map(W::shutdown).collect()
             }
+        }
+    }
+}
+
+impl<W: QueueGroupWorker + 'static> DeviceState<W> {
+    /// A device that is not activated and has no threads yet.
+    pub(crate) fn new(resources: Vec<W::Resources>) -> Self {
+        Self::Configuring {
+            resources,
+            threads: ParkedThreads::Inline,
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+
+    /// The inline worker of an activated inline device.
+    pub(crate) fn inline_worker(&self) -> Option<&W> {
+        match self {
+            Self::Active(ActiveDevice::Inline(worker)) => Some(worker),
+            _ => None,
+        }
+    }
+
+    /// See [`Self::inline_worker`].
+    pub(crate) fn inline_worker_mut(&mut self) -> Option<&mut W> {
+        match self {
+            Self::Active(ActiveDevice::Inline(worker)) => Some(worker),
+            _ => None,
+        }
+    }
+
+    /// Spawns one parked thread per queue group of a device that has none, so that it runs
+    /// threaded once activated. `thread` names the thread of a group and clones the queue eventfds
+    /// the transport needs while the worker owns the originals. If one thread fails to spawn, the
+    /// ones before it are torn down again: a device with only some groups threaded could not run
+    /// the others.
+    pub(crate) fn spawn_workers(
+        &mut self,
+        seccomp_filter: &Arc<BpfProgram>,
+        mut thread: impl FnMut(&W::Resources) -> Result<(String, Vec<EventFd>), WorkerError>,
+    ) -> Result<(), WorkerError> {
+        let Self::Configuring {
+            resources,
+            threads: threads @ ParkedThreads::Inline,
+        } = self
+        else {
+            return Ok(());
+        };
+        let mut spawned = Vec::with_capacity(resources.len());
+        for group in resources.iter() {
+            match thread(group).and_then(|(name, queue_evts)| {
+                WorkerHandle::spawn(seccomp_filter.clone(), name, queue_evts)
+            }) {
+                Ok(handle) => spawned.push(handle),
+                Err(err) => {
+                    finish_all(spawned);
+                    return Err(err);
+                }
+            }
+        }
+        *threads = ParkedThreads::Threaded(spawned);
+        Ok(())
+    }
+
+    /// Activates the data path: builds every group's worker from its resources and runs it inline,
+    /// or starts it on its thread. `queue_cfg` gives a group's queue configuration, cloned for the
+    /// transport when the workers go to threads. If a thread cannot take its worker, every thread
+    /// is torn down and the device is left without a data path.
+    pub(crate) fn activate(
+        &mut self,
+        interrupt: Arc<dyn VirtioInterrupt>,
+        mut worker: impl FnMut(W::Resources) -> W,
+        queue_cfg: impl Fn(&W::Resources) -> Vec<QueueConfig>,
+    ) -> Result<(), WorkerError> {
+        let Self::Configuring {
+            mut resources,
+            threads,
+        } = std::mem::replace(self, Self::Placeholder)
+        else {
+            panic!("only a configuring device can be activated");
+        };
+        match threads {
+            ParkedThreads::Inline => {
+                assert_eq!(
+                    resources.len(),
+                    1,
+                    "an inline data path has one queue group"
+                );
+                let group = resources.pop().unwrap();
+                *self = Self::Active(ActiveDevice::Inline(Box::new(worker(group))));
+            }
+            ParkedThreads::Threaded(handles) => {
+                assert_eq!(
+                    handles.len(),
+                    resources.len(),
+                    "one worker thread must be spawned for each queue group"
+                );
+                let queue_cfg = resources.iter().flat_map(&queue_cfg).collect();
+                for (group, handle) in resources.into_iter().zip(&handles) {
+                    if let Err(err) = handle.start(worker(group)) {
+                        finish_all(handles);
+                        return Err(err);
+                    }
+                }
+                *self = Self::Active(ActiveDevice::Threaded {
+                    workers: ThreadedWorkers::Running(handles),
+                    queue_cfg,
+                    interrupt,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the data path back from an activated device, keeping its threads parked for the next
+    /// activation. `idle` resets the resources of a device that was not activated, which never
+    /// left it.
+    pub(crate) fn reset(&mut self, idle: impl FnMut(&mut W::Resources)) {
+        let next = match std::mem::replace(self, Self::Placeholder) {
+            Self::Configuring {
+                mut resources,
+                threads,
+            } => {
+                resources.iter_mut().for_each(idle);
+                Self::Configuring { resources, threads }
+            }
+            Self::Active(active) => {
+                let (resources, threads) = active.into_resources();
+                Self::Configuring { resources, threads }
+            }
+            Self::Placeholder => unreachable!("not a device state"),
+        };
+        *self = next;
+    }
+
+    /// Tears the data path down and joins every thread. Returns every queue group's resources,
+    /// each after its final quiesce, so that the device can finish the teardown, for example with
+    /// one backend flush.
+    pub(crate) fn teardown(&mut self) -> Vec<W::Resources> {
+        match std::mem::replace(self, Self::Placeholder) {
+            Self::Configuring { resources, threads } => {
+                if let ParkedThreads::Threaded(handles) = threads {
+                    finish_all(handles);
+                }
+                resources
+            }
+            Self::Active(active) => active.shutdown(),
+            Self::Placeholder => Vec::new(),
         }
     }
 }
@@ -1524,5 +1689,160 @@ pub(crate) mod tests {
         handle.start(worker).unwrap();
         wait_for(2);
         handle.request_finish().join();
+    }
+
+    /// The state of a mock device with `groups` queue groups, not activated and without threads.
+    fn mock_device(groups: usize) -> DeviceState<MockWorker> {
+        DeviceState::new((0..groups).map(|_| MockResources).collect())
+    }
+
+    fn activate_mock(state: &mut DeviceState<MockWorker>, counters: &Arc<MockCounters>) {
+        state
+            .activate(
+                crate::devices::virtio::test_utils::default_interrupt(),
+                |_| MockWorker {
+                    counters: counters.clone(),
+                },
+                |_| vec![QueueConfig::new(16)],
+            )
+            .unwrap();
+    }
+
+    fn spawn_mock_threads(state: &mut DeviceState<MockWorker>) {
+        state
+            .spawn_workers(&Arc::new(vec![]), |_| {
+                Ok(("fc_q_mock".to_string(), Vec::new()))
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn test_device_state_inline() {
+        let counters = Arc::new(MockCounters::default());
+        let mut state = mock_device(1);
+        assert!(!state.is_active());
+        assert!(state.inline_worker().is_none());
+
+        // Without threads, the one queue group runs inline, on the caller's thread.
+        activate_mock(&mut state, &counters);
+        assert!(state.is_active());
+        assert!(state.inline_worker().is_some());
+        assert!(state.inline_worker_mut().is_some());
+
+        // A reset takes the resources back, still without threads.
+        state.reset(|_| panic!("the resources were with the worker"));
+        let DeviceState::Configuring {
+            resources,
+            threads: ParkedThreads::Inline,
+        } = &state
+        else {
+            panic!("a reset must leave the device configuring, inline");
+        };
+        assert_eq!(resources.len(), 1);
+        assert!(state.inline_worker_mut().is_none());
+
+        // Resources that never left the device are reset where they are.
+        let mut idle = 0;
+        state.reset(|_| idle += 1);
+        assert_eq!(idle, 1);
+
+        activate_mock(&mut state, &counters);
+        assert_eq!(state.teardown().len(), 1);
+        assert_eq!(counters.shut_down.load(Ordering::Relaxed), 1);
+        assert!(matches!(state, DeviceState::Placeholder));
+    }
+
+    #[test]
+    fn test_device_state_threaded() {
+        let counters = Arc::new(MockCounters::default());
+        let mut state = mock_device(2);
+        spawn_mock_threads(&mut state);
+        // Spawning again keeps the threads it has.
+        state
+            .spawn_workers(&Arc::new(vec![]), |_| panic!("threads spawned twice"))
+            .unwrap();
+
+        activate_mock(&mut state, &counters);
+        let DeviceState::Active(ActiveDevice::Threaded { queue_cfg, .. }) = &state else {
+            panic!("a device with threads runs threaded");
+        };
+        assert_eq!(queue_cfg.len(), 2);
+        assert!(state.inline_worker().is_none());
+
+        // A reset keeps the threads parked for the next activation.
+        state.reset(|_| panic!("the resources were with the workers"));
+        let DeviceState::Configuring {
+            resources,
+            threads: ParkedThreads::Threaded(handles),
+        } = &state
+        else {
+            panic!("a reset must leave the device configuring, with its threads");
+        };
+        assert_eq!((resources.len(), handles.len()), (2, 2));
+
+        activate_mock(&mut state, &counters);
+        assert_eq!(state.teardown().len(), 2);
+        assert_eq!(counters.shut_down.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn test_device_state_configuring_teardown() {
+        // A device torn down before activation joins its parked threads and returns its resources.
+        let mut state = mock_device(2);
+        spawn_mock_threads(&mut state);
+        assert_eq!(state.teardown().len(), 2);
+        assert!(state.teardown().is_empty());
+    }
+
+    #[test]
+    fn test_device_state_spawn_failure() {
+        // A thread that cannot be spawned tears down the ones before it: the device stays inline.
+        let mut state = mock_device(2);
+        let mut spawned = 0;
+        let err = state.spawn_workers(&Arc::new(vec![]), |_| {
+            spawned += 1;
+            if spawned == 2 {
+                Err(WorkerError::Disconnected)
+            } else {
+                Ok(("fc_q_mock".to_string(), Vec::new()))
+            }
+        });
+        assert!(matches!(err, Err(WorkerError::Disconnected)));
+        assert!(matches!(
+            state,
+            DeviceState::Configuring {
+                threads: ParkedThreads::Inline,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_device_state_start_failure() {
+        // A thread that cannot take its worker leaves the device without a data path, with every
+        // thread torn down.
+        let mut state = DeviceState::<PanicWorker>::new(vec![(), ()]);
+        state
+            .spawn_workers(&Arc::new(vec![]), |_| {
+                Ok(("fc_q_panic".to_string(), Vec::new()))
+            })
+            .unwrap();
+        let DeviceState::Configuring {
+            threads: ParkedThreads::Threaded(handles),
+            ..
+        } = &state
+        else {
+            unreachable!()
+        };
+        // Kill the first thread, so that it cannot take a worker.
+        handles[0].start(PanicWorker).unwrap();
+        let _ = handles[0].hand_back().unwrap().wait();
+        let err = state.activate(
+            crate::devices::virtio::test_utils::default_interrupt(),
+            |()| PanicWorker,
+            |()| Vec::new(),
+        );
+        assert!(err.is_err());
+        assert!(matches!(state, DeviceState::Placeholder));
     }
 }

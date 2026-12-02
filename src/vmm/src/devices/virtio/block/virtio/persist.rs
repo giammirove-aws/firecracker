@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroU16;
 use vmm_sys_util::eventfd::EventFd;
 
-use super::device::{BlockResources, BlockRuntimeState, DiskProperties};
+use super::device::{BlockResources, DiskProperties};
 use super::*;
 use crate::devices::virtio::block::persist::BlockConstructorArgs;
 use crate::devices::virtio::block::virtio::device::{
@@ -20,7 +20,7 @@ use crate::devices::virtio::generated::virtio_blk::{
     VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO,
 };
 use crate::devices::virtio::persist::{PersistError, VirtioDeviceState};
-use crate::devices::virtio::worker::{ActiveDevice, ParkedThreads, ThreadedWorkers};
+use crate::devices::virtio::worker::{ActiveDevice, DeviceState, ThreadedWorkers};
 use crate::rate_limiter::persist::RateLimiterState;
 use crate::rate_limiter::{RateLimiter, SharedRateLimiter};
 use crate::snapshot::Persist;
@@ -79,10 +79,8 @@ impl Persist<'_> for VirtioBlock {
     type Error = VirtioBlockError;
 
     fn save(&self) -> Self::State {
-        let virtio_state = if let BlockRuntimeState::Active(ActiveDevice::Threaded {
-            workers,
-            ..
-        }) = &self.state
+        let virtio_state = if let DeviceState::Active(ActiveDevice::Threaded { workers, .. }) =
+            &self.state
         {
             // `prepare_save` has paused the workers, so their queues cannot move under the
             // snapshot.
@@ -185,7 +183,7 @@ impl Persist<'_> for VirtioBlock {
 
             config,
             rate_limiter: SharedRateLimiter::new(rate_limiter),
-            state: BlockRuntimeState::Configuring(resources, ParkedThreads::Inline),
+            state: DeviceState::new(resources),
             metrics: BlockMetricsPerDevice::alloc(state.id.clone()),
         })
     }

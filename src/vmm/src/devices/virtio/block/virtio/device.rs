@@ -39,9 +39,7 @@ use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
 use crate::devices::virtio::generated::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 use crate::devices::virtio::queue::{InvalidAvailIdx, Queue, QueueConfig};
 use crate::devices::virtio::transport::{VirtioInterrupt, VirtioInterruptType};
-use crate::devices::virtio::worker::{
-    ActiveDevice, ParkedThreads, ThreadedWorkers, WorkerError, WorkerHandle, finish_all,
-};
+use crate::devices::virtio::worker::{ActiveDevice, DeviceState, ThreadedWorkers, WorkerError};
 use crate::impl_device_type;
 use crate::logger::{IncMetric, error, warn};
 use crate::rate_limiter::{BucketUpdate, RateLimiter, SharedRateLimiter};
@@ -395,21 +393,8 @@ pub struct VirtioBlock {
 
     pub(crate) config: VirtioBlockConfig,
     pub(crate) rate_limiter: SharedRateLimiter,
-    pub(crate) state: BlockRuntimeState,
+    pub(crate) state: DeviceState<BlockWorker>,
     pub metrics: Arc<BlockDeviceMetrics>,
-}
-
-/// State of the block data-path resources.
-#[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum BlockRuntimeState {
-    // Vmm owns the runtime resources before activation, and the worker threads they will run on,
-    // if any
-    Configuring(Vec<BlockResources>, ParkedThreads<BlockWorker>),
-    // Data path activated, inline or on worker threads
-    Active(ActiveDevice<BlockWorker>),
-    // Placeholder to hold state when activating
-    Placeholder,
 }
 
 /// Runtime resources used by the block data path.
@@ -545,7 +530,7 @@ impl VirtioBlock {
 
             config,
             rate_limiter: SharedRateLimiter::new(rate_limiter),
-            state: BlockRuntimeState::Configuring(resources, ParkedThreads::Inline),
+            state: DeviceState::new(resources),
             metrics,
         })
     }
@@ -557,27 +542,27 @@ impl VirtioBlock {
 
     pub(crate) fn resources(&self) -> &[BlockResources] {
         match &self.state {
-            BlockRuntimeState::Configuring(resources, _) => resources,
-            BlockRuntimeState::Active(ActiveDevice::Inline(worker)) => {
+            DeviceState::Configuring { resources, .. } => resources,
+            DeviceState::Active(ActiveDevice::Inline(worker)) => {
                 std::slice::from_ref(&worker.resources)
             }
-            BlockRuntimeState::Active(ActiveDevice::Threaded { .. }) => {
+            DeviceState::Active(ActiveDevice::Threaded { .. }) => {
                 unreachable!("worker thread owns the runtime resources")
             }
-            BlockRuntimeState::Placeholder => unreachable!("not a runtime state"),
+            DeviceState::Placeholder => unreachable!("not a runtime state"),
         }
     }
 
     pub(crate) fn resources_mut(&mut self) -> &mut [BlockResources] {
         match &mut self.state {
-            BlockRuntimeState::Configuring(resources, _) => resources,
-            BlockRuntimeState::Active(ActiveDevice::Inline(worker)) => {
+            DeviceState::Configuring { resources, .. } => resources,
+            DeviceState::Active(ActiveDevice::Inline(worker)) => {
                 std::slice::from_mut(&mut worker.resources)
             }
-            BlockRuntimeState::Active(ActiveDevice::Threaded { .. }) => {
+            DeviceState::Active(ActiveDevice::Threaded { .. }) => {
                 unreachable!("worker thread owns the runtime resources")
             }
-            BlockRuntimeState::Placeholder => unreachable!("not a runtime state"),
+            DeviceState::Placeholder => unreachable!("not a runtime state"),
         }
     }
 
@@ -590,7 +575,7 @@ impl VirtioBlock {
     pub(crate) fn is_threaded_active(&self) -> bool {
         matches!(
             self.state,
-            BlockRuntimeState::Active(ActiveDevice::Threaded { .. })
+            DeviceState::Active(ActiveDevice::Threaded { .. })
         )
     }
 
@@ -600,14 +585,14 @@ impl VirtioBlock {
     /// about new buffers in the queue. Production events reach the inline worker directly.
     #[cfg(test)]
     pub(crate) fn process_queue_event(&mut self) {
-        if let BlockRuntimeState::Active(ActiveDevice::Inline(worker)) = &mut self.state {
+        if let Some(worker) = self.state.inline_worker_mut() {
             worker.process_queue_event();
         }
     }
 
     /// Process device virtio queue(s).
     pub fn process_virtio_queues(&mut self) -> Result<(), InvalidAvailIdx> {
-        if let BlockRuntimeState::Active(ActiveDevice::Inline(worker)) = &mut self.state {
+        if let Some(worker) = self.state.inline_worker_mut() {
             worker.process_queue()
         } else {
             Ok(())
@@ -623,21 +608,21 @@ impl VirtioBlock {
         // Upon rate limiter event, call the rate limiter handler
         // and restart processing the queue.
         match &mut self.state {
-            BlockRuntimeState::Active(ActiveDevice::Inline(worker)) => {
+            DeviceState::Active(ActiveDevice::Inline(worker)) => {
                 worker.process_queue().unwrap();
             }
             // Workers are paused only while the VM is paused, when rate limiter events are not
             // polled; resuming kicks them.
-            BlockRuntimeState::Active(active) => active.kick_running_threads(),
-            BlockRuntimeState::Configuring(_, _) => {}
-            BlockRuntimeState::Placeholder => unreachable!("not a runtime state"),
+            DeviceState::Active(active) => active.kick_running_threads(),
+            DeviceState::Configuring { .. } => {}
+            DeviceState::Placeholder => unreachable!("not a runtime state"),
         }
     }
 
     /// See [`Self::process_queue_event`].
     #[cfg(test)]
     pub fn process_async_completion_event(&mut self) {
-        if let BlockRuntimeState::Active(ActiveDevice::Inline(worker)) = &mut self.state {
+        if let Some(worker) = self.state.inline_worker_mut() {
             worker.process_async_completion_event();
         }
     }
@@ -646,7 +631,7 @@ impl VirtioBlock {
     pub fn update_disk_image(&mut self, disk_image_path: String) -> Result<(), VirtioBlockError> {
         // Worker threads run the disk. Take the workers back as for a snapshot, switch them below,
         // and start them again: on the old disk if the switch failed.
-        if let BlockRuntimeState::Active(ActiveDevice::Threaded {
+        if let DeviceState::Active(ActiveDevice::Threaded {
             workers: ThreadedWorkers::Running(_),
             ..
         }) = &self.state
@@ -661,7 +646,7 @@ impl VirtioBlock {
         let read_only = self.config.is_read_only;
         let file_engine_type = self.config.file_engine_type;
         let nsectors = match &mut self.state {
-            BlockRuntimeState::Configuring(resources, _) => {
+            DeviceState::Configuring { resources, .. } => {
                 let (last, rest) = resources
                     .split_last_mut()
                     .expect("block device must have at least one queue");
@@ -671,13 +656,13 @@ impl VirtioBlock {
                 last.disk.update(disk_image_path, read_only)?;
                 last.disk.nsectors
             }
-            BlockRuntimeState::Active(ActiveDevice::Inline(worker)) => {
+            DeviceState::Active(ActiveDevice::Inline(worker)) => {
                 worker.update_disk_image(disk_image_path, read_only)?
             }
             // The paused workers, taken back for a snapshot or above. Every queue opens its own
             // descriptor of the new file before any is switched, so that a failure leaves them all
             // on the old one.
-            BlockRuntimeState::Active(ActiveDevice::Threaded {
+            DeviceState::Active(ActiveDevice::Threaded {
                 workers: ThreadedWorkers::Paused(paused),
                 ..
             }) => {
@@ -694,10 +679,10 @@ impl VirtioBlock {
                 }
                 nsectors
             }
-            BlockRuntimeState::Active(ActiveDevice::Threaded { .. }) => {
+            DeviceState::Active(ActiveDevice::Threaded { .. }) => {
                 unreachable!("running workers were taken back above")
             }
-            BlockRuntimeState::Placeholder => unreachable!("not a runtime state"),
+            DeviceState::Placeholder => unreachable!("not a runtime state"),
         };
         self.config_space.capacity = nsectors.to_le();
         self.config.path_on_host = config_path;
@@ -729,7 +714,7 @@ impl VirtioBlock {
     pub fn prepare_save(&mut self) {
         // Take every worker back, so their queues cannot move under the snapshot, then flush once
         // all of them drained. A second snapshot of the same pause finds them paused already.
-        if let BlockRuntimeState::Active(active) = &mut self.state {
+        if let DeviceState::Active(active) = &mut self.state {
             active.prepare_save();
             flush_disk(
                 active
@@ -744,32 +729,16 @@ impl VirtioBlock {
         &mut self,
         seccomp_filter: &Arc<BpfProgram>,
     ) -> Result<(), WorkerError> {
-        if let BlockRuntimeState::Configuring(resources, threads @ ParkedThreads::Inline) =
-            &mut self.state
-        {
-            let mut spawned: Vec<WorkerHandle<BlockWorker>> = Vec::with_capacity(resources.len());
-            for resource in resources.iter() {
-                let name = format!("fc_q{}_{}", resource.queue_idx, self.config.drive_id);
-                // The transport keeps writing to the queue eventfd after the original moved into
-                // the worker, so the handle keeps a clone of it.
-                let worker = match resource
-                    .queue_evt
-                    .try_clone()
-                    .map_err(WorkerError::Spawn)
-                    .and_then(|queue_evt| {
-                        WorkerHandle::spawn(seccomp_filter.clone(), name, vec![queue_evt])
-                    }) {
-                    Ok(worker) => worker,
-                    Err(err) => {
-                        finish_all(spawned);
-                        return Err(err);
-                    }
-                };
-                spawned.push(worker);
-            }
-            *threads = ParkedThreads::Threaded(spawned);
-        }
-        Ok(())
+        let drive_id = &self.config.drive_id;
+        self.state.spawn_workers(seccomp_filter, |resource| {
+            // The transport keeps writing to the queue eventfd after the original moved into the
+            // worker, so the handle keeps a clone of it.
+            let queue_evt = resource.queue_evt.try_clone().map_err(WorkerError::Spawn)?;
+            Ok((
+                format!("fc_q{}_{drive_id}", resource.queue_idx),
+                vec![queue_evt],
+            ))
+        })
     }
 }
 
@@ -802,60 +771,56 @@ impl VirtioDevice for VirtioBlock {
 
     fn queue_config(&self, index: usize) -> Option<&QueueConfig> {
         match &self.state {
-            BlockRuntimeState::Configuring(resources, _) => {
+            DeviceState::Configuring { resources, .. } => {
                 resources.get(index).map(|r| &r.queue.config)
             }
-            BlockRuntimeState::Active(ActiveDevice::Inline(worker)) => {
+            DeviceState::Active(ActiveDevice::Inline(worker)) => {
                 (index == 0).then_some(&worker.resources.queue.config)
             }
-            BlockRuntimeState::Active(ActiveDevice::Threaded { queue_cfg, .. }) => {
-                queue_cfg.get(index)
-            }
-            BlockRuntimeState::Placeholder => unreachable!("not a runtime state"),
+            DeviceState::Active(ActiveDevice::Threaded { queue_cfg, .. }) => queue_cfg.get(index),
+            DeviceState::Placeholder => unreachable!("not a runtime state"),
         }
     }
 
     fn queue_config_mut(&mut self, index: usize) -> Option<&mut QueueConfig> {
         match &mut self.state {
-            BlockRuntimeState::Configuring(resources, _) => {
+            DeviceState::Configuring { resources, .. } => {
                 resources.get_mut(index).map(|r| &mut r.queue.config)
             }
-            BlockRuntimeState::Active(ActiveDevice::Inline(worker)) => {
+            DeviceState::Active(ActiveDevice::Inline(worker)) => {
                 (index == 0).then_some(&mut worker.resources.queue.config)
             }
-            BlockRuntimeState::Active(ActiveDevice::Threaded { queue_cfg, .. }) => {
+            DeviceState::Active(ActiveDevice::Threaded { queue_cfg, .. }) => {
                 queue_cfg.get_mut(index)
             }
-            BlockRuntimeState::Placeholder => unreachable!("not a runtime state"),
+            DeviceState::Placeholder => unreachable!("not a runtime state"),
         }
     }
 
     fn queue_event(&self, index: usize) -> Option<&EventFd> {
         match &self.state {
-            BlockRuntimeState::Configuring(resources, _) => {
+            DeviceState::Configuring { resources, .. } => {
                 resources.get(index).map(|r| &r.queue_evt)
             }
-            BlockRuntimeState::Active(ActiveDevice::Inline(worker)) => {
+            DeviceState::Active(ActiveDevice::Inline(worker)) => {
                 (index == 0).then_some(&worker.resources.queue_evt)
             }
             // One queue per worker: the transport's clone is the handle's only queue eventfd.
-            BlockRuntimeState::Active(ActiveDevice::Threaded { workers, .. }) => {
+            DeviceState::Active(ActiveDevice::Threaded { workers, .. }) => {
                 workers.handle(index).and_then(|handle| handle.queue_evt(0))
             }
-            BlockRuntimeState::Placeholder => unreachable!("not a runtime state"),
+            DeviceState::Placeholder => unreachable!("not a runtime state"),
         }
     }
 
     fn interrupt_trigger(&self) -> &dyn VirtioInterrupt {
         match &self.state {
-            BlockRuntimeState::Active(ActiveDevice::Inline(worker)) => {
+            DeviceState::Active(ActiveDevice::Inline(worker)) => {
                 worker.active_state.interrupt.deref()
             }
-            BlockRuntimeState::Active(ActiveDevice::Threaded { interrupt, .. }) => {
-                interrupt.deref()
-            }
-            BlockRuntimeState::Configuring(_, _) => panic!("Device is not initialized"),
-            BlockRuntimeState::Placeholder => unreachable!("not a runtime state"),
+            DeviceState::Active(ActiveDevice::Threaded { interrupt, .. }) => interrupt.deref(),
+            DeviceState::Configuring { .. } => panic!("Device is not initialized"),
+            DeviceState::Placeholder => unreachable!("not a runtime state"),
         }
     }
 
@@ -881,7 +846,7 @@ impl VirtioDevice for VirtioBlock {
 
         let event_idx = self.has_feature(u64::from(VIRTIO_RING_F_EVENT_IDX));
 
-        let BlockRuntimeState::Configuring(resources, _) = &mut self.state else {
+        let DeviceState::Configuring { resources, .. } = &mut self.state else {
             unreachable!("inactive device is not configurable");
         };
 
@@ -903,61 +868,30 @@ impl VirtioDevice for VirtioBlock {
             return Err(ActivateError::EventFd);
         }
 
-        let BlockRuntimeState::Configuring(mut resources, threads) =
-            std::mem::replace(&mut self.state, BlockRuntimeState::Placeholder)
-        else {
-            unreachable!("state checked before activation");
-        };
-
-        match threads {
-            ParkedThreads::Inline => {
-                assert_eq!(resources.len(), 1, "inline block must have one queue");
-                self.state =
-                    BlockRuntimeState::Active(ActiveDevice::Inline(Box::new(BlockWorker {
-                        resources: resources.pop().unwrap(),
-                        rate_limiter: self.rate_limiter.clone(),
-                        discard_supported: self.acked_features & (1u64 << VIRTIO_BLK_F_DISCARD)
-                            != 0,
-                        active_state: ActiveState { mem, interrupt },
-                        metrics: self.metrics.clone(),
-                        #[cfg(test)]
-                        test_event: None,
-                    })));
-            }
-            ParkedThreads::Threaded(worker_handles) => {
-                assert_eq!(
-                    worker_handles.len(),
-                    resources.len(),
-                    "one worker must be spawned for each block queue"
-                );
-                let queue_cfg = resources.iter().map(|r| r.queue.config.clone()).collect();
-                for (resources, handle) in resources.into_iter().zip(&worker_handles) {
-                    handle.start(BlockWorker {
-                        resources,
-                        rate_limiter: self.rate_limiter.clone(),
-                        discard_supported: self.acked_features & (1u64 << VIRTIO_BLK_F_DISCARD)
-                            != 0,
-                        active_state: ActiveState {
-                            mem: mem.clone(),
-                            interrupt: interrupt.clone(),
-                        },
-                        metrics: self.metrics.clone(),
-                        #[cfg(test)]
-                        test_event: None,
-                    })?;
-                }
-                self.state = BlockRuntimeState::Active(ActiveDevice::Threaded {
-                    workers: ThreadedWorkers::Running(worker_handles),
-                    queue_cfg,
-                    interrupt,
-                });
-            }
-        }
+        let rate_limiter = &self.rate_limiter;
+        let discard_supported = self.acked_features & (1u64 << VIRTIO_BLK_F_DISCARD) != 0;
+        let metrics = &self.metrics;
+        self.state.activate(
+            interrupt.clone(),
+            |resources| BlockWorker {
+                resources,
+                rate_limiter: rate_limiter.clone(),
+                discard_supported,
+                active_state: ActiveState {
+                    mem: mem.clone(),
+                    interrupt: interrupt.clone(),
+                },
+                metrics: metrics.clone(),
+                #[cfg(test)]
+                test_event: None,
+            },
+            |resources| vec![resources.queue.config.clone()],
+        )?;
         Ok(())
     }
 
     fn is_activated(&self) -> bool {
-        matches!(&self.state, BlockRuntimeState::Active(_))
+        self.state.is_active()
     }
 
     fn deactivate(&mut self) {
@@ -967,28 +901,17 @@ impl VirtioDevice for VirtioBlock {
     fn _reset(&mut self) -> bool {
         // Resources coming back from workers were drained by `BlockWorker::into_resources`; only
         // the ones that never left the device still need it.
-        let state = std::mem::replace(&mut self.state, BlockRuntimeState::Placeholder);
-        let (resources, threads) = match state {
-            BlockRuntimeState::Active(active) => active.into_resources(),
-            BlockRuntimeState::Configuring(mut resources, threads) => {
-                resources.iter_mut().for_each(BlockResources::reset);
-                (resources, threads)
-            }
-            BlockRuntimeState::Placeholder => unreachable!("not a runtime state"),
-        };
-
+        self.state.reset(BlockResources::reset);
         assert_eq!(
-            resources.len(),
+            self.resources().len(),
             self.num_queues(),
             "reset must recover every block queue"
         );
-
-        self.state = BlockRuntimeState::Configuring(resources, threads);
         true
     }
 
     fn reset_queues(&mut self) {
-        if let BlockRuntimeState::Configuring(resources, _) = &mut self.state {
+        if let DeviceState::Configuring { resources, .. } = &mut self.state {
             for resource in resources {
                 resource.queue.reset();
             }
@@ -997,22 +920,22 @@ impl VirtioDevice for VirtioBlock {
 
     fn kick(&mut self) {
         match &mut self.state {
-            BlockRuntimeState::Active(ActiveDevice::Inline(_)) => self.notify_queue_events(),
-            BlockRuntimeState::Active(active) => active.kick_threads(),
-            BlockRuntimeState::Configuring(_, _) => {}
-            BlockRuntimeState::Placeholder => unreachable!("not a runtime state"),
+            DeviceState::Active(ActiveDevice::Inline(_)) => self.notify_queue_events(),
+            DeviceState::Active(active) => active.kick_threads(),
+            DeviceState::Configuring { .. } => {}
+            DeviceState::Placeholder => unreachable!("not a runtime state"),
         }
     }
 
     fn commit_dirty(&self) {
         match &self.state {
-            BlockRuntimeState::Configuring(resources, _) => {
+            DeviceState::Configuring { resources, .. } => {
                 for resource in resources {
                     resource.queue.commit_dirty();
                 }
             }
-            BlockRuntimeState::Active(active) => active.commit_dirty(),
-            BlockRuntimeState::Placeholder => unreachable!("not a runtime state"),
+            DeviceState::Active(active) => active.commit_dirty(),
+            DeviceState::Placeholder => unreachable!("not a runtime state"),
         }
     }
 }
@@ -1020,19 +943,7 @@ impl VirtioDevice for VirtioBlock {
 impl Drop for VirtioBlock {
     fn drop(&mut self) {
         // Every queue completes its pending I/O first, then the drive flushes once.
-        let mut resources = match std::mem::replace(&mut self.state, BlockRuntimeState::Placeholder)
-        {
-            BlockRuntimeState::Active(active) => active.shutdown(),
-            // Nothing was submitted since activation or the reset, which drained every queue.
-            BlockRuntimeState::Configuring(resources, threads) => {
-                // A parked thread owns no runtime resources: finishing only joins it.
-                if let ParkedThreads::Threaded(handles) = threads {
-                    finish_all(handles);
-                }
-                resources
-            }
-            BlockRuntimeState::Placeholder => return,
-        };
+        let mut resources = self.state.teardown();
         if self.config.cache_type == CacheType::Writeback {
             flush_disk(&mut resources);
         }
@@ -1060,6 +971,7 @@ mod tests {
     use crate::devices::virtio::block::virtio::{DEFAULT_BLOCK_NUM_QUEUES, IO_URING_NUM_ENTRIES};
     use crate::devices::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
     use crate::devices::virtio::test_utils::{VirtQueue, default_interrupt, default_mem};
+    use crate::devices::virtio::worker::ParkedThreads;
     use crate::rate_limiter::{TokenBucket, TokenType};
     use crate::seccomp::BPF_MAX_LEN;
     use crate::vstate::memory::{Address, Bytes, GuestAddress};
@@ -2381,7 +2293,7 @@ mod tests {
 
     /// How many workers of the threaded `block` are paused, taken back from their threads.
     fn paused_workers(block: &VirtioBlock) -> usize {
-        let BlockRuntimeState::Active(ActiveDevice::Threaded { workers, .. }) = &block.state else {
+        let DeviceState::Active(ActiveDevice::Threaded { workers, .. }) = &block.state else {
             panic!("the block device must be active on worker threads");
         };
         match workers {
@@ -2729,7 +2641,7 @@ mod tests {
                 VIRTIO_BLK_S_OK
             );
         }
-        let BlockRuntimeState::Active(ActiveDevice::Threaded { workers, .. }) = &block.state else {
+        let DeviceState::Active(ActiveDevice::Threaded { workers, .. }) = &block.state else {
             unreachable!()
         };
         assert!(matches!(workers, ThreadedWorkers::Paused(paused) if paused.len() == 2));
@@ -2827,8 +2739,10 @@ mod tests {
 
             assert!(block.reset());
             assert!(!block.queue_config(1).unwrap().ready);
-            let BlockRuntimeState::Configuring(resources, ParkedThreads::Threaded(handles)) =
-                &block.state
+            let DeviceState::Configuring {
+                resources,
+                threads: ParkedThreads::Threaded(handles),
+            } = &block.state
             else {
                 panic!("reset must leave the block device configuring, with its threads");
             };
@@ -2972,7 +2886,7 @@ mod tests {
 
         // Every queue now runs on the new file.
         block.prepare_save();
-        let BlockRuntimeState::Active(ActiveDevice::Threaded {
+        let DeviceState::Active(ActiveDevice::Threaded {
             workers: ThreadedWorkers::Paused(paused),
             ..
         }) = &block.state
@@ -3013,7 +2927,7 @@ mod tests {
             // only failure a test can force without fault injection.
             assert_eq!(paused_workers(&block), 0);
             block.prepare_save();
-            let BlockRuntimeState::Active(ActiveDevice::Threaded {
+            let DeviceState::Active(ActiveDevice::Threaded {
                 workers: ThreadedWorkers::Paused(paused),
                 ..
             }) = &block.state
@@ -3049,7 +2963,7 @@ mod tests {
                 assert!(!block.is_activated());
                 assert_eq!(block.acked_features(), 0);
                 assert!(!block.queue_config(0).unwrap().ready);
-                let BlockRuntimeState::Configuring(_, threads) = &block.state else {
+                let DeviceState::Configuring { threads, .. } = &block.state else {
                     panic!("reset must leave the block device configuring");
                 };
                 assert_eq!(matches!(threads, ParkedThreads::Threaded(_)), threaded);
