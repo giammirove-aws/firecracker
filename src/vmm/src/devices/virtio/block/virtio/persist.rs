@@ -20,7 +20,7 @@ use crate::devices::virtio::generated::virtio_blk::{
     VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO,
 };
 use crate::devices::virtio::persist::{PersistError, VirtioDeviceState};
-use crate::devices::virtio::worker::ThreadedWorkers;
+use crate::devices::virtio::worker::{ParkedThreads, ThreadedWorkers};
 use crate::rate_limiter::persist::RateLimiterState;
 use crate::rate_limiter::{RateLimiter, SharedRateLimiter};
 use crate::snapshot::Persist;
@@ -181,7 +181,7 @@ impl Persist<'_> for VirtioBlock {
 
             config,
             rate_limiter: SharedRateLimiter::new(rate_limiter),
-            state: BlockRuntimeState::Configuring(resources, Vec::new()),
+            state: BlockRuntimeState::Configuring(resources, ParkedThreads::Inline),
             metrics: BlockMetricsPerDevice::alloc(state.id.clone()),
         })
     }

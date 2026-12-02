@@ -376,6 +376,15 @@ pub(crate) fn finish_all<W: QueueGroupWorker + 'static>(
     finishing.into_iter().map(FinishingWorker::join).collect()
 }
 
+/// The worker threads of a device that is not activated.
+#[derive(Debug)]
+pub(crate) enum ParkedThreads<W: QueueGroupWorker> {
+    /// None: the data path runs inline, on the VMM thread, once activated.
+    Inline,
+    /// One parked thread per queue group, in queue group order, waiting for activation.
+    Threaded(Vec<WorkerHandle<W>>),
+}
+
 /// Where the workers of a threaded device are, one per queue group.
 #[derive(Debug)]
 pub(crate) enum ThreadedWorkers<W: QueueGroupWorker> {
