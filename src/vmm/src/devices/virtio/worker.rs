@@ -34,6 +34,8 @@ use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::EventManager;
+use crate::devices::virtio::queue::QueueConfig;
+use crate::devices::virtio::transport::VirtioInterrupt;
 use crate::logger::{error, warn};
 use crate::seccomp::{BpfProgram, apply_filter};
 
@@ -385,6 +387,22 @@ pub(crate) enum ParkedThreads<W: QueueGroupWorker> {
     Threaded(Vec<WorkerHandle<W>>),
 }
 
+/// The data path of an activated device.
+#[derive(Debug)]
+pub(crate) enum ActiveDevice<W: QueueGroupWorker> {
+    /// One queue group on the VMM thread. Boxed, because a worker is far larger than the threaded
+    /// form.
+    Inline(Box<W>),
+    /// One queue group per worker thread.
+    Threaded {
+        workers: ThreadedWorkers<W>,
+        /// A clone of the queue configuration, which the transport keeps reading after the
+        /// originals moved into the workers.
+        queue_cfg: Vec<QueueConfig>,
+        interrupt: Arc<dyn VirtioInterrupt>,
+    },
+}
+
 /// Where the workers of a threaded device are, one per queue group.
 #[derive(Debug)]
 pub(crate) enum ThreadedWorkers<W: QueueGroupWorker> {
@@ -401,6 +419,170 @@ impl<W: QueueGroupWorker + 'static> ThreadedWorkers<W> {
         match self {
             Self::Running(handles) => handles.get(index),
             Self::Paused(paused) => paused.get(index).map(|(handle, _)| handle),
+        }
+    }
+}
+
+impl<W: QueueGroupWorker + 'static> ActiveDevice<W> {
+    /// Quiesces the data path for a snapshot. Running workers are all asked to come back before
+    /// any is waited for, so that they quiesce in parallel; workers already paused stay so.
+    pub(crate) fn prepare_save(&mut self) {
+        match self {
+            Self::Inline(worker) => worker.prepare_save(),
+            Self::Threaded { workers, .. } => {
+                if let ThreadedWorkers::Running(handles) = workers {
+                    let handles = std::mem::take(handles);
+                    let back = hand_back_all(&handles)
+                        .expect("an active queue group worker must answer a hand-back");
+                    let paused = handles
+                        .into_iter()
+                        .zip(back)
+                        .map(|(handle, worker)| {
+                            let worker = worker
+                                .expect("an active queue group worker must hand its worker back");
+                            (handle, worker)
+                        })
+                        .collect();
+                    *workers = ThreadedWorkers::Paused(paused);
+                }
+            }
+        }
+    }
+
+    /// The workers the device holds: the inline one, or the threaded ones while paused.
+    pub(crate) fn held_workers_mut(&mut self) -> impl Iterator<Item = &mut W> {
+        let (inline, paused): (Option<&mut W>, &mut [(WorkerHandle<W>, W)]) = match self {
+            Self::Inline(worker) => (Some(worker.as_mut()), &mut []),
+            Self::Threaded {
+                workers: ThreadedWorkers::Paused(paused),
+                ..
+            } => (None, paused.as_mut_slice()),
+            Self::Threaded { .. } => (None, &mut []),
+        };
+        inline
+            .into_iter()
+            .chain(paused.iter_mut().map(|(_, worker)| worker))
+    }
+
+    /// Starts paused workers again, then kicks every worker thread. An inline worker is left to
+    /// the device, which runs it from the VMM event loop.
+    pub(crate) fn kick_threads(&mut self) {
+        let Self::Threaded { workers, .. } = self else {
+            return;
+        };
+        if let ThreadedWorkers::Paused(paused) = workers {
+            let handles = std::mem::take(paused)
+                .into_iter()
+                .map(|(handle, worker)| {
+                    if let Err(err) = handle.start(worker) {
+                        error!("Failed to restart a queue group worker: {err}");
+                    }
+                    handle
+                })
+                .collect();
+            *workers = ThreadedWorkers::Running(handles);
+        }
+        let ThreadedWorkers::Running(handles) = workers else {
+            unreachable!("the workers were started above");
+        };
+        for handle in handles.iter() {
+            if let Err(err) = handle.kick() {
+                error!("Failed to kick a queue group worker: {err}");
+            }
+        }
+    }
+
+    /// Kicks the worker threads that are running, without starting paused ones.
+    pub(crate) fn kick_running_threads(&self) {
+        if let Self::Threaded {
+            workers: ThreadedWorkers::Running(handles),
+            ..
+        } = self
+        {
+            for handle in handles {
+                if let Err(err) = handle.kick() {
+                    error!("Failed to kick a queue group worker: {err}");
+                }
+            }
+        }
+    }
+
+    /// Marks dirty the queue pages written since the last call: directly for the workers the device
+    /// holds, through their threads for the running ones, all asked before any is waited for.
+    pub(crate) fn commit_dirty(&self) {
+        match self {
+            Self::Inline(worker) => worker.commit_dirty(),
+            Self::Threaded {
+                workers: ThreadedWorkers::Running(handles),
+                ..
+            } => {
+                for result in commit_dirty_all(handles) {
+                    if let Err(err) = result {
+                        error!("Failed to commit the dirty pages of a queue group worker: {err}");
+                    }
+                }
+            }
+            Self::Threaded {
+                workers: ThreadedWorkers::Paused(paused),
+                ..
+            } => {
+                for (_, worker) in paused {
+                    worker.commit_dirty();
+                }
+            }
+        }
+    }
+
+    /// Takes every queue group's resources back for a later activation, keeping the threads parked.
+    pub(crate) fn into_resources(self) -> (Vec<W::Resources>, ParkedThreads<W>) {
+        match self {
+            Self::Inline(worker) => (vec![worker.into_resources()], ParkedThreads::Inline),
+            Self::Threaded {
+                workers: ThreadedWorkers::Running(handles),
+                ..
+            } => {
+                let resources = reset_all(&handles)
+                    .expect("an active queue group worker must answer a reset")
+                    .into_iter()
+                    .map(|resources| {
+                        resources.expect("an active queue group worker must return its resources")
+                    })
+                    .collect();
+                (resources, ParkedThreads::Threaded(handles))
+            }
+            // Not reached in production: workers are paused only while the VM is paused, when the
+            // guest cannot reset the device, or inside a device operation that starts them again
+            // before returning. Kept so that a reset there would still recover every queue group.
+            Self::Threaded {
+                workers: ThreadedWorkers::Paused(paused),
+                ..
+            } => {
+                let (handles, workers): (Vec<_>, Vec<_>) = paused.into_iter().unzip();
+                let resources = workers.into_iter().map(W::into_resources).collect();
+                (resources, ParkedThreads::Threaded(handles))
+            }
+        }
+    }
+
+    /// Tears the data path down: every worker's final quiesce, every thread joined, all asked
+    /// before any is waited for. Returns every queue group's resources.
+    pub(crate) fn shutdown(self) -> Vec<W::Resources> {
+        match self {
+            Self::Inline(worker) => vec![worker.shutdown()],
+            Self::Threaded {
+                workers: ThreadedWorkers::Running(handles),
+                ..
+            } => finish_all(handles).into_iter().flatten().collect(),
+            // A parked thread owns no resources: finishing it only joins it. The paused workers
+            // quiesced when they were handed back, so their final quiesce finds nothing in flight.
+            Self::Threaded {
+                workers: ThreadedWorkers::Paused(paused),
+                ..
+            } => {
+                let (handles, workers): (Vec<_>, Vec<_>) = paused.into_iter().unzip();
+                finish_all(handles);
+                workers.into_iter().map(W::shutdown).collect()
+            }
         }
     }
 }
@@ -1158,5 +1340,189 @@ pub(crate) mod tests {
         // It hands its resources back as the thread exits.
         assert!(handle.request_finish().join().is_some());
         assert_eq!(counters.shut_down.load(Ordering::Relaxed), 1);
+    }
+
+    /// An activated threaded mock device with `groups` running workers.
+    fn threaded_mock(groups: usize, counters: &Arc<MockCounters>) -> ActiveDevice<MockWorker> {
+        let handles = (0..groups)
+            .map(|_| {
+                let (handle, _) = spawn_mock();
+                handle
+                    .start(MockWorker {
+                        counters: counters.clone(),
+                    })
+                    .unwrap();
+                handle
+            })
+            .collect();
+        ActiveDevice::Threaded {
+            workers: ThreadedWorkers::Running(handles),
+            queue_cfg: Vec::new(),
+            interrupt: crate::devices::virtio::test_utils::default_interrupt(),
+        }
+    }
+
+    #[test]
+    fn test_active_device_inline() {
+        let counters = Arc::new(MockCounters::default());
+        let inline = || {
+            ActiveDevice::Inline(Box::new(MockWorker {
+                counters: counters.clone(),
+            }))
+        };
+        let mut active = inline();
+        active.prepare_save();
+        assert_eq!(counters.prepared_save.load(Ordering::Relaxed), 1);
+        assert_eq!(active.held_workers_mut().count(), 1);
+        active.commit_dirty();
+        assert_eq!(counters.committed_dirty.load(Ordering::Relaxed), 1);
+        // Kicking an inline worker is the device's, from its event loop.
+        active.kick_threads();
+        active.kick_running_threads();
+        assert_eq!(counters.kicked.load(Ordering::Relaxed), 0);
+        let (resources, threads) = active.into_resources();
+        assert_eq!(resources.len(), 1);
+        assert!(matches!(threads, ParkedThreads::Inline));
+
+        assert_eq!(inline().shutdown().len(), 1);
+        assert_eq!(counters.shut_down.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_active_device_threaded() {
+        let counters = Arc::new(MockCounters::default());
+        let mut active = threaded_mock(2, &counters);
+        assert_eq!(active.held_workers_mut().count(), 0);
+
+        // A snapshot pauses every worker; a second snapshot of the same pause finds them paused.
+        active.prepare_save();
+        active.prepare_save();
+        assert_eq!(counters.prepared_save.load(Ordering::Relaxed), 2);
+        assert_eq!(active.held_workers_mut().count(), 2);
+        // The device commits for the workers it holds, and a rate limiter kick does not restart
+        // them.
+        active.commit_dirty();
+        assert_eq!(counters.committed_dirty.load(Ordering::Relaxed), 2);
+        active.kick_running_threads();
+        assert_eq!(active.held_workers_mut().count(), 2);
+
+        // Resuming starts them again and kicks them on their threads. The dirty commit goes
+        // through the threads, so the kicks before it have been handled when it returns.
+        active.kick_threads();
+        assert_eq!(active.held_workers_mut().count(), 0);
+        active.commit_dirty();
+        assert_eq!(counters.committed_dirty.load(Ordering::Relaxed), 4);
+        assert_eq!(counters.kicked.load(Ordering::Relaxed), 2);
+        active.kick_running_threads();
+
+        // A reset takes every group back and keeps the threads parked.
+        let (resources, threads) = active.into_resources();
+        assert_eq!(counters.kicked.load(Ordering::Relaxed), 4);
+        let ParkedThreads::Threaded(handles) = threads else {
+            panic!("a reset must keep the threads");
+        };
+        assert_eq!((resources.len(), handles.len()), (2, 2));
+        finish_all(handles);
+
+        // Teardown returns every group's resources after each worker's final quiesce.
+        assert_eq!(threaded_mock(2, &counters).shutdown().len(), 2);
+        assert_eq!(counters.shut_down.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn test_active_device_paused() {
+        let counters = Arc::new(MockCounters::default());
+        // Paused workers are the device's: a reset takes their resources directly.
+        let mut active = threaded_mock(2, &counters);
+        active.prepare_save();
+        let (resources, threads) = active.into_resources();
+        assert_eq!(resources.len(), 2);
+        let ParkedThreads::Threaded(handles) = threads else {
+            panic!("a reset must keep the threads");
+        };
+        finish_all(handles);
+
+        // Teardown joins the parked threads and shuts the paused workers down here.
+        let mut active = threaded_mock(2, &counters);
+        active.prepare_save();
+        assert_eq!(active.shutdown().len(), 2);
+        assert_eq!(counters.shut_down.load(Ordering::Relaxed), 2);
+    }
+
+    /// A worker that counts the epoll events it receives on one eventfd.
+    #[derive(Debug)]
+    struct EventWorker {
+        evt: EventFd,
+        counters: Arc<MockCounters>,
+    }
+
+    impl QueueGroupWorker for EventWorker {
+        type Resources = ();
+
+        fn events(&self) -> Vec<WorkerEvent> {
+            vec![WorkerEvent {
+                fd: self.evt.as_raw_fd(),
+                token: 7,
+                events: EventSet::IN,
+            }]
+        }
+
+        fn process(&mut self, token: u32) {
+            assert_eq!(token, 7);
+            self.evt.read().unwrap();
+            self.counters.processed.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn prepare_save(&mut self) {}
+
+        fn kick(&mut self) {}
+
+        fn commit_dirty(&self) {}
+
+        fn into_resources(self) {}
+
+        fn shutdown(self) {}
+    }
+
+    #[test]
+    fn test_worker_serves_its_events() {
+        let counters = Arc::new(MockCounters::default());
+        let evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let notify = evt.try_clone().unwrap();
+        let handle = WorkerHandle::<EventWorker>::spawn(
+            Arc::new(vec![]),
+            "fc_q0_event".to_string(),
+            Vec::new(),
+        )
+        .unwrap();
+        handle
+            .start(EventWorker {
+                evt,
+                counters: counters.clone(),
+            })
+            .unwrap();
+        let processed = || counters.processed.load(Ordering::Relaxed);
+        let wait_for = |n| {
+            for _ in 0..500 {
+                if processed() == n {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(processed(), n);
+        };
+
+        // A running worker is woken through epoll by its own sources, with the token it declared.
+        notify.write(1).unwrap();
+        wait_for(1);
+
+        // Handed back, it no longer watches them: a notification waits for the next start.
+        let worker = handle.hand_back().unwrap().wait().unwrap().unwrap();
+        notify.write(1).unwrap();
+        handle.commit_dirty().unwrap().wait().unwrap();
+        assert_eq!(processed(), 1);
+        handle.start(worker).unwrap();
+        wait_for(2);
+        handle.request_finish().join();
     }
 }

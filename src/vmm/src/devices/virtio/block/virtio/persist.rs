@@ -20,7 +20,7 @@ use crate::devices::virtio::generated::virtio_blk::{
     VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO,
 };
 use crate::devices::virtio::persist::{PersistError, VirtioDeviceState};
-use crate::devices::virtio::worker::{ParkedThreads, ThreadedWorkers};
+use crate::devices::virtio::worker::{ActiveDevice, ParkedThreads, ThreadedWorkers};
 use crate::rate_limiter::persist::RateLimiterState;
 use crate::rate_limiter::{RateLimiter, SharedRateLimiter};
 use crate::snapshot::Persist;
@@ -79,10 +79,14 @@ impl Persist<'_> for VirtioBlock {
     type Error = VirtioBlockError;
 
     fn save(&self) -> Self::State {
-        let virtio_state = if let BlockRuntimeState::Threaded(active) = &self.state {
+        let virtio_state = if let BlockRuntimeState::Active(ActiveDevice::Threaded {
+            workers,
+            ..
+        }) = &self.state
+        {
             // `prepare_save` has paused the workers, so their queues cannot move under the
             // snapshot.
-            let ThreadedWorkers::Paused(paused) = &active.workers else {
+            let ThreadedWorkers::Paused(paused) = workers else {
                 panic!(
                     "a threaded block device is saved only after prepare_save paused its workers"
                 );
