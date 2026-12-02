@@ -40,8 +40,8 @@ use crate::devices::virtio::generated::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 use crate::devices::virtio::queue::{InvalidAvailIdx, Queue, QueueConfig};
 use crate::devices::virtio::transport::{VirtioInterrupt, VirtioInterruptType};
 use crate::devices::virtio::worker::{
-    QueueGroupWorker, WorkerError, WorkerHandle, commit_dirty_all, finish_all, hand_back_all,
-    reset_all,
+    QueueGroupWorker, ThreadedWorkers, WorkerError, WorkerHandle, commit_dirty_all, finish_all,
+    hand_back_all, reset_all,
 };
 use crate::impl_device_type;
 use crate::logger::{IncMetric, error, warn};
@@ -418,36 +418,9 @@ pub(crate) enum BlockRuntimeState {
 /// VMM-side state when data paths run on worker threads
 #[derive(Debug)]
 pub(crate) struct ThreadedActive {
-    pub(crate) workers: ThreadedWorkers,
+    pub(crate) workers: ThreadedWorkers<BlockWorker>,
     interrupt: Arc<dyn VirtioInterrupt>,
     queue_configs: Vec<QueueConfig>,
-}
-
-/// Where the workers of an activated threaded device are, one per queue.
-#[derive(Debug)]
-pub(crate) enum ThreadedWorkers {
-    /// On their threads, reached through their handles.
-    Running(Vec<WorkerHandle<BlockWorker>>),
-    /// Handed back to the device for a snapshot (see `VirtioBlock::prepare_save`), each with the
-    /// handle of its thread, parked meanwhile. Nothing serves their queues until the next kick
-    /// starts them again.
-    Paused(Vec<(WorkerHandle<BlockWorker>, BlockWorker)>),
-}
-
-impl ThreadedWorkers {
-    fn len(&self) -> usize {
-        match self {
-            Self::Running(handles) => handles.len(),
-            Self::Paused(paused) => paused.len(),
-        }
-    }
-
-    fn handle(&self, index: usize) -> Option<&WorkerHandle<BlockWorker>> {
-        match self {
-            Self::Running(handles) => handles.get(index),
-            Self::Paused(paused) => paused.get(index).map(|(handle, _)| handle),
-        }
-    }
 }
 
 /// Runtime resources used by the block data path.
@@ -1024,11 +997,6 @@ impl VirtioDevice for VirtioBlock {
         let state = std::mem::replace(&mut self.state, BlockRuntimeState::Placeholder);
         let (resources, worker_handles) = match state {
             BlockRuntimeState::Threaded(active) => {
-                assert_eq!(
-                    active.workers.len(),
-                    active.queue_configs.len(),
-                    "active block queues must have one worker each"
-                );
                 match active.workers {
                     ThreadedWorkers::Running(handles) => {
                         let resources = reset_all(&handles)

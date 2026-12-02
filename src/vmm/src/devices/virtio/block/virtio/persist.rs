@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroU16;
 use vmm_sys_util::eventfd::EventFd;
 
-use super::device::{BlockResources, BlockRuntimeState, DiskProperties, ThreadedWorkers};
+use super::device::{BlockResources, BlockRuntimeState, DiskProperties};
 use super::*;
 use crate::devices::virtio::block::persist::BlockConstructorArgs;
 use crate::devices::virtio::block::virtio::device::{
@@ -20,6 +20,7 @@ use crate::devices::virtio::generated::virtio_blk::{
     VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO,
 };
 use crate::devices::virtio::persist::{PersistError, VirtioDeviceState};
+use crate::devices::virtio::worker::ThreadedWorkers;
 use crate::rate_limiter::persist::RateLimiterState;
 use crate::rate_limiter::{RateLimiter, SharedRateLimiter};
 use crate::snapshot::Persist;

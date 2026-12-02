@@ -376,6 +376,26 @@ pub(crate) fn finish_all<W: QueueGroupWorker + 'static>(
     finishing.into_iter().map(FinishingWorker::join).collect()
 }
 
+/// Where the workers of a threaded device are, one per queue group.
+#[derive(Debug)]
+pub(crate) enum ThreadedWorkers<W: QueueGroupWorker> {
+    /// On their threads, reached through their handles.
+    Running(Vec<WorkerHandle<W>>),
+    /// Handed back to the device for a snapshot, each with the handle of its thread, parked
+    /// meanwhile. Nothing serves their queues until the next kick starts them again.
+    Paused(Vec<(WorkerHandle<W>, W)>),
+}
+
+impl<W: QueueGroupWorker + 'static> ThreadedWorkers<W> {
+    /// The handle of the thread of queue group `index`.
+    pub(crate) fn handle(&self, index: usize) -> Option<&WorkerHandle<W>> {
+        match self {
+            Self::Running(handles) => handles.get(index),
+            Self::Paused(paused) => paused.get(index).map(|(handle, _)| handle),
+        }
+    }
+}
+
 impl<W: QueueGroupWorker> WorkerShell<W> {
     /// Registers the worker's epoll sources. Called on every transition into `Running`.
     ///
