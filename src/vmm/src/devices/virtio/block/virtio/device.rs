@@ -746,7 +746,17 @@ impl VirtioBlock {
                 last.disk.nsectors
             }
             BlockRuntimeState::Inline(worker) => {
-                worker.update_disk_image(disk_image_path, read_only)?
+                // The new engine knows nothing of the requests in flight: complete them on the
+                // old file and flush it first.
+                worker.prepare_save(FlushMode::DrainAndFlush);
+                let result = worker.update_disk_image(disk_image_path, read_only);
+                // The drained engine has room again, whether or not the switch succeeded:
+                // process what the guest queued meanwhile.
+                worker.resources.is_io_engine_throttled = false;
+                worker
+                    .process_queue()
+                    .unwrap_or_else(|err| error!("Failed to process block queue: {:?}", err));
+                result?
             }
             BlockRuntimeState::Threaded(active) => {
                 let (last, rest) = active
@@ -2705,6 +2715,34 @@ mod tests {
         // The worker commits the used ring write before it drops the queue.
         drop(block);
         assert!(used_ring_dirty(&mem, &vq));
+    }
+
+    #[test]
+    fn test_inline_update_disk_completes_requests_in_flight() {
+        let mut block = default_block(FileEngineType::Async);
+        let mem = default_mem();
+        let vq = VirtQueue::new(GuestAddress(0), &mem, IO_URING_NUM_ENTRIES * 4);
+        block.resources_mut()[0].queue = vq.create_queue();
+        let interrupt = default_interrupt();
+        block.activate(mem.clone(), interrupt.clone()).unwrap();
+
+        // More requests than the ring holds: the engine is full and throttles the queue.
+        add_flush_requests_batch(&mut block, &vq, IO_URING_NUM_ENTRIES + 10);
+        simulate_queue_event(&mut block, Some(false));
+        assert!(block.resources()[0].is_io_engine_throttled);
+
+        let disk = TempFile::new().unwrap();
+        disk.as_file().set_len(0x1000).unwrap();
+        block
+            .update_disk_image(disk.as_path().to_str().unwrap().to_string())
+            .unwrap();
+        // The requests in flight completed on the old file, and the rest went to the new one.
+        // Only the queue interrupt matters below: the update's config interrupt is acked.
+        interrupt.ack_interrupt(VirtioInterruptType::Config);
+        assert!(!block.resources()[0].is_io_engine_throttled);
+        check_flush_requests_batch(IO_URING_NUM_ENTRIES, &vq);
+        simulate_async_completion_event(&mut block, true);
+        check_flush_requests_batch(IO_URING_NUM_ENTRIES + 10, &vq);
     }
 
     #[test]
